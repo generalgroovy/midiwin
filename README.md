@@ -22,6 +22,18 @@ Use `-ResetConfig` only when you want to replace your mappings with the shipped 
 
 The F1 uses its HID driver. X1 raw USB access requires WinUSB; the separate `setup-x1-winusb.ps1` documents the guarded Zadig workflow. Ordinary setup and testing do not require changing drivers.
 
+## Architecture and design
+
+The mapping layer works with logical controls. A rule for a fader describes its device, control, event kind and modifiers. It does not need to know where a value sits in a USB report.
+
+1. [Device readers](midiwin/hardware.py) decode F1 HID reports and X1 USB input through separate paths. Both emit the [same event type](midiwin/common.py), so callers can use a common routing interface.
+2. [EventRouter](midiwin/router.py) updates held modifiers before checking enabled mappings. [Layer rules](midiwin/mapping_rules.py) explain which conditions block a mapping. The inspector can use those rules to preview a Shift or Hotcue combination.
+3. [ActionDispatcher](midiwin/actions.py) translates a match into a Windows operation. For example, a window adjustment needs the foreground handle and window rectangle. That Win32 work stays out of the report decoders.
+
+**Why separate detection from execution?** A controller can be visible to the driver while a modifier prevents its mapping from firing. The [CLI](midiwin/cli.py) puts monitoring and dry runs into read-only dispatch mode. This lets you inspect the input path before a mapping can move a window or change a display setting.
+
+[Mapping tests](tests/test_mapping_rehearsal.py) · [Windows controller tests](tests/test_midiwin.py)
+
 ## Check and find controls
 
 The console opens on **Mappings**, ready to explore without hardware. The setup strip shows the profile name, enabled mapping count and last device check. Use the tabs to switch tools; the strip contains only the next setup action. Its next-action button guides **Check saved profile → Detect devices → Monitor input**, with failures kept retryable. The full profile path is in **Display settings**.
