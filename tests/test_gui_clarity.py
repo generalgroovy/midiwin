@@ -56,3 +56,38 @@ class ClarityTests(unittest.TestCase):
         view.mapping_query.set.assert_called_once_with("")
         view.mapping_state.set.assert_called_once_with("All")
         view.mapping_search.focus_set.assert_called_once()
+
+    def test_find_opens_mappings_and_selects_existing_query(self):
+        view = self.view()
+        view.show_tab = Mock()
+        view.mapping_search = Mock()
+        self.assertEqual(view.find_mapping(Mock()), "break")
+        view.show_tab.assert_called_once_with("mappings")
+        view.mapping_search.selection_range.assert_called_once_with(0, "end")
+
+    def test_browse_focuses_first_visible_profile_id_without_inspection(self):
+        view = self.view()
+        view.tree = Mock()
+        view.tree.selection.return_value = ()
+        view.tree.get_children.return_value = ("7", "10")
+        view.inspect_mapping = Mock()
+        self.assertEqual(view.focus_mapping_result(), "break")
+        view.tree.selection_set.assert_called_once_with("7")
+        view.tree.focus.assert_called_once_with("7")
+        view.tree.see.assert_called_once_with("7")
+        view.tree.focus_set.assert_called_once()
+        view.inspect_mapping.assert_not_called()
+
+    def test_enter_uses_existing_selection_and_leaves_empty_search_alone(self):
+        view = self.view()
+        view.tree = Mock()
+        view.tree.selection.return_value = ("10",)
+        view.tree.get_children.return_value = ("7", "10")
+        view.inspect_mapping = Mock()
+        view.focus_mapping_result(inspect=True)
+        view.tree.selection_set.assert_called_once_with("10")
+        view.tree.selection.return_value = ()
+        view.tree.get_children.return_value = ()
+        view.focus_mapping_result(inspect=True)
+        view.inspect_mapping.assert_called_once()
+        view.tree.focus_set.assert_called_once()

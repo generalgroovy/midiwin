@@ -38,11 +38,13 @@ The mapping layer works with logical controls. A rule for a fader describes its 
 
 The console opens on **Mappings**, ready to explore without hardware. The setup strip shows the profile name, enabled mapping count and last device check. Use the tabs to switch tools; the strip contains only the next setup action. Its next-action button guides **Check saved profile → Detect devices → Monitor input**, with failures kept retryable. The full profile path is in **Display settings**.
 
-Search by device, control, action, layer or state; filter Enabled/Disabled. **Clear filters** resets both the search and state filter and returns focus to search. No matches explains how to recover. Search does not edit the profile.
+Press **Ctrl+F** from any main tab to search by device, control, action, layer or state. Try `f1 grid_1` to compare the two Shift layers in the default profile. Press **Down** to browse matches or **Enter** to inspect the selected match offline (the first match if none is selected). **Esc** in search or **Clear filters** resets both the query and the Enabled/Disabled filter.
 
 **Monitor & runtime** separates inspection (mapped actions off) from controls that apply mappings to your desktop. Its persistent process line stays separate from one-off diagnostic feedback. “Device check complete” means the command finished: review its list, then monitor actual input. It does not mean a controller was found or tested. Background state is not assumed at startup.
 
 Select a row and choose **Inspect / try event** (or press Enter). The inspector shows readable field labels (**Show JSON** exposes exact configuration syntax), the complete mapping, referenced script/model definition where present, and an offline routing rehearsal. Choose an event and enter held controls such as `f1.shift`; **Try event** explains which mappings are eligible and why others are blocked. Multiple eligible mappings are shown in configuration order. Search also finds numeric parameters and profile fields; the table scrolls in both directions.
+
+An **Eligible** mapping passes the routing rules. For scripts, the inspector also flags missing or disabled slots and invalid command formats. Try a press on `f1` control `grid_3` with `f1.shift` held in the default profile. The mapping is eligible, but its script slot is disabled.
 
 The inspector uses a snapshot of the loaded profile. Reopen it after reloading to inspect new configuration. It never opens controllers or runs mapped commands; it does not simulate action values, throttling, timing or hardware response. Windows tracks qualified `shift` / `hotcue` modifiers only; releases clear those modifiers before routing.
 

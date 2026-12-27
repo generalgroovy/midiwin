@@ -85,6 +85,34 @@ class MappingRehearsalTests(unittest.TestCase):
             preview_event(config, "f1", "grid_1", "press")
         self.assertEqual(config, original)
 
+    def test_script_slot_warnings_are_separate_from_routing(self):
+        config = fixture()
+        config["mappings"][1].update(action="script_slot", slot="demo")
+        for slots, warning in [
+            ({}, "Script slot is missing"),
+            (None, "Invalid script_slots section"),
+            ({"demo": None}, "Invalid script slot definition"),
+            ({"demo": {"enabled": False}}, "Script slot is disabled"),
+            ({"demo": {"command": ["EXAMPLE"]}}, "Script slot is disabled"),
+            ({"demo": {"enabled": True, "command": []}}, "Script slot needs a command"),
+            ({"demo": {"enabled": True, "command": " "}}, "Script slot needs a command"),
+            ({"demo": {"enabled": True, "command": ["EXAMPLE"]}}, ""),
+            ({"demo": {"enabled": True, "command": "EXAMPLE"}}, ""),
+        ]:
+            with self.subTest(slots=slots):
+                config["script_slots"] = slots
+                report = preview_event(config, "f1", "grid_1", "press", "f1.shift")
+                self.assertEqual(report["decisions"][1][2], [])
+                text = preview_text(report, config)
+                self.assertNotIn("EXAMPLE", text)
+                if warning:
+                    self.assertIn("script_slot:demo — Eligible · " + warning, text)
+                else:
+                    self.assertEqual(text, preview_text(report))
+        config["mappings"][1].pop("slot")
+        blocked = preview_event(config, "f1", "grid_1", "press")
+        self.assertIn("Hold f1.shift · Mapping has no script slot name", preview_text(blocked, config))
+
     def test_search_includes_parameters_and_keeps_real_indices(self):
         config = fixture()
         self.assertEqual(mapping_rows(config, "17")[0][0], "0")

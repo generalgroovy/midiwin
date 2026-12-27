@@ -224,6 +224,25 @@ class MidiWinGui:
         self.mapping_state.set("All")
         self.mapping_search.focus_set()
 
+    def find_mapping(self, _event: tk.Event) -> str:
+        self.show_tab("mappings")
+        self.mapping_search.selection_range(0, "end")
+        self.mapping_search.icursor("end")
+        return "break"
+
+    def focus_mapping_result(self, *, inspect: bool = False) -> str:
+        # A filtered row keeps its original profile ID, even when it is first.
+        candidates = self.tree.selection() or self.tree.get_children()
+        if candidates:
+            key = candidates[0]
+            self.tree.selection_set(key)
+            self.tree.focus(key)
+            self.tree.see(key)
+            self.tree.focus_set()
+            if inspect:
+                self.inspect_mapping()
+        return "break"
+
     def update_mapping_action(self) -> None:
         if hasattr(self, "inspect_button"):
             self.inspect_button.configure(state="normal" if self.tree.selection() else "disabled")
@@ -338,14 +357,18 @@ class MidiWinGui:
         self.mapping_query = tk.StringVar()
         self.mapping_state = tk.StringVar(value="All")
         self.mapping_count = tk.StringVar()
-        ttk.Label(search, text="Find mapping").pack(side="left")
+        ttk.Label(search, text="Find mapping (Ctrl+F)").pack(side="left")
         self.mapping_search = ttk.Entry(search, textvariable=self.mapping_query)
         self.mapping_search.pack(side="left", fill="x", expand=True, padx=6)
+        self.root.bind("<Control-f>", self.find_mapping, add="+")
+        self.mapping_search.bind("<Down>", lambda _event: self.focus_mapping_result())
+        self.mapping_search.bind("<Return>", lambda _event: self.focus_mapping_result(inspect=True))
+        self.mapping_search.bind("<Escape>", lambda _event: self.clear_mapping_filters())
         self.clear_search_button = ttk.Button(search, text="Clear filters", command=self.clear_mapping_filters)
         self.clear_search_button.pack(side="left", padx=(0, 6))
         ttk.Combobox(search, textvariable=self.mapping_state, values=("All", "Enabled", "Disabled"), state="readonly", width=10).pack(side="left")
         ttk.Label(search, textvariable=self.mapping_count).pack(side="left", padx=6)
-        self.mapping_hint = tk.StringVar(value="Select a mapping to rehearse it. No device or desktop action is needed.")
+        self.mapping_hint = tk.StringVar()
         ttk.Label(parent, textvariable=self.mapping_hint, wraplength=800).pack(anchor="w", pady=(0, 6))
         columns = ("device", "control", "kind", "action", "layer", "state")
         table = ttk.Frame(parent)
@@ -383,9 +406,9 @@ class MidiWinGui:
                 self.tree.selection_add(key)
         if hasattr(self, "mapping_hint"):
             filtered = bool(self.mapping_query.get().strip()) or self.mapping_state.get() != "All"
-            self.mapping_hint.set("No matches. Clear filters to see all mappings." if not rows and filtered else
+            self.mapping_hint.set("No matches. Use Clear filters or press Esc in search to see all mappings." if not rows and filtered else
                                   "This profile has no mappings. Open the configuration to add controls." if not rows else
-                                  "Select a mapping to rehearse it. No device or desktop action is needed.")
+                                  "Search by control or action. Press Down to browse results or Enter to inspect offline.")
         self.update_mapping_action()
 
     def _refresh_readiness(self) -> None:

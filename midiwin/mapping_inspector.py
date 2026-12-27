@@ -34,7 +34,30 @@ def mapping_details(config: dict[str, Any], mapping: dict[str, Any], raw: bool =
     return "\n\n".join(sections)
 
 
-def preview_text(report: dict[str, Any]) -> str:
+def _slot_warning(config: dict[str, Any], mapping: dict[str, Any]) -> str:
+    """Check the saved definition without resolving or executing a command."""
+    slots = config.get("script_slots", {})
+    slot = str(mapping.get("slot", ""))
+    if not slot:
+        return "Mapping has no script slot name"
+    if not isinstance(slots, dict):
+        return "Invalid script_slots section"
+    if slot not in slots:
+        return "Script slot is missing"
+    spec = slots[slot]
+    if not isinstance(spec, dict):
+        return "Invalid script slot definition"
+    if not spec.get("enabled", False):
+        return "Script slot is disabled"
+    command = spec.get("command")
+    if isinstance(command, str) and command.strip():
+        return ""
+    if isinstance(command, list) and command and isinstance(command[0], str) and command[0].strip():
+        return ""
+    return "Script slot needs a command or a list starting with a program name"
+
+
+def preview_text(report: dict[str, Any], config: dict[str, Any] | None = None) -> str:
     decisions = report["decisions"]
     eligible = sum(not reasons for _, _, reasons in decisions)
     heading = f"{eligible} eligible mapping(s) for {report['control']}"
@@ -48,7 +71,12 @@ def preview_text(report: dict[str, Any]) -> str:
         detail = mapping.get("slot") or mapping.get("parameter")
         if detail:
             action += ":" + str(detail)
-        lines.append(f"#{index + 1} {action} — " + ("; ".join(reasons) if reasons else "Eligible"))
+        status = "; ".join(reasons) if reasons else "Eligible"
+        if config is not None and mapping.get("action") == "script_slot":
+            warning = _slot_warning(config, mapping)
+            if warning:
+                status += " · " + warning
+        lines.append(f"#{index + 1} {action} — {status}")
     if eligible > 1:
         lines.append("\nEvery eligible mapping is routed, in profile order.")
     return "\n".join(lines)
@@ -129,7 +157,7 @@ class MappingInspector(tk.Toplevel):
     def preview(self) -> None:
         try:
             report = preview_event(self.config_snapshot, self.device.get(), self.control.get(), self.kind.get(), self.held.get(), self.profile.get())
-            text = preview_text(report)
+            text = preview_text(report, self.config_snapshot)
         except (ValueError, TypeError, AttributeError, KeyError) as error:
             text = f"Could not preview: {error}"
         self._write(self.result, text)
