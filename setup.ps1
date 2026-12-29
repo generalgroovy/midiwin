@@ -43,15 +43,28 @@ if (-not (Test-Path $Venv)) {
 }
 
 & $Python -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) { throw 'Could not upgrade pip.' }
 & $Python -m pip install -e "$Repo[dev]"
+if ($LASTEXITCODE -ne 0) { throw 'Could not install MIDIWIN dependencies.' }
+
+# Validate before replacing a profile or changing any shortcuts.
+& $Python -m midiwin --config (Join-Path $Repo 'config.default.json') --validate-config
+if ($LASTEXITCODE -ne 0) { throw 'The bundled profile failed validation.' }
+if ((Test-Path $Config) -and -not $ResetConfig) {
+    & $Python -m midiwin --config $Config --validate-config
+    if ($LASTEXITCODE -ne 0) { throw 'Existing profile needs repair. Your files were preserved.' }
+}
+& $Python -m pytest
+if ($LASTEXITCODE -ne 0) { throw 'MIDIWIN tests failed. Setup stopped before changing shortcuts.' }
 
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $ConfigDir "scripts") | Out-Null
 
 if ($ResetConfig -and (Test-Path $Config)) {
-    $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    Copy-Item $Config "$Config.backup-$Stamp"
-    Remove-Item $Config
+    $Stamp = Get-Date -Format "yyyyMMdd-HHmmss-fffffff"
+    $Replacement = Join-Path $ConfigDir "config.new-$Stamp"
+    Copy-Item -LiteralPath (Join-Path $Repo "config.default.json") -Destination $Replacement
+    [System.IO.File]::Replace($Replacement, $Config, "$Config.backup-$Stamp")
 }
 if (-not (Test-Path $Config)) {
     Copy-Item (Join-Path $Repo "config.default.json") $Config
@@ -94,9 +107,6 @@ if (-not $NoStartup) {
     $Shortcut.WindowStyle = 7
     $Shortcut.Save()
 }
-
-& $Python -m midiwin --validate-config
-& $Python -m pytest
 
 if ($BuildExe) {
     & (Join-Path $Repo "build-exe.ps1")

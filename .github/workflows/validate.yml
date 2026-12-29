@@ -35,6 +35,8 @@ jobs:
           python -m venv .venv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\build-exe.ps1
+      - name: Run packaged CLI through the GUI executable
+        run: python tests/frozen_workflow.py
       - uses: actions/upload-artifact@v4
         with:
           name: MIDIWIN-windows
