@@ -51,4 +51,4 @@ def preview_event(config: dict[str, Any], device: str, control: str, kind: str,
             reasons.append("Needs " + str(mapping.get("kind", "event kind")))
         reasons.extend(layer_reasons(mapping, held))
         decisions.append((index, mapping, reasons))
-    return {"control": control, "profile": "", "decisions": decisions}
+    return {"control": control, "profile": "", "decisions": decisions, "held_after": tuple(sorted(held))}

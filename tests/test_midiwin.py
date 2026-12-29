@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from types import SimpleNamespace
 
 from midiwin.common import ControlEvent, load_config, validate_config
 from midiwin.hardware import _normalize_f1_report

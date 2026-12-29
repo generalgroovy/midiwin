@@ -1,4 +1,4 @@
-"""Target-platform Tk acceptance in CI only; no hardware or process operations."""
+"""Exercise real widgets. Screen captures are restricted to isolated CI desktops."""
 import json
 import os
 import sys
@@ -13,8 +13,9 @@ from midiwin.common import load_config
 
 
 def run():
-    if os.environ.get("CI") != "true":
-        raise SystemExit("Run this target-platform UI workflow in CI; no local desktop interaction.")
+    capture_images = os.environ.get("CI") == "true"
+    if not capture_images and "--local" not in sys.argv:
+        raise SystemExit("Pass --local for a temporary Tk window without screenshots.")
     evidence = Path("artifacts/tk-quality")
     evidence.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as folder:
@@ -30,7 +31,6 @@ def run():
             with patch("subprocess.Popen", side_effect=AssertionError("UI launched a process")), patch("subprocess.run", side_effect=AssertionError("UI ran a command")):
                 view = gui.MidiWinGui(root, profile)
                 # Real widgets, synthetic completion messages: no controller/process activity.
-                from PIL import ImageGrab
                 width, height = min(1180, root.winfo_screenwidth() - 48), min(760, root.winfo_screenheight() - 100)
                 root.geometry(f"{width}x{height}+10+10")
                 root.deiconify()
@@ -38,10 +38,13 @@ def run():
                 assert view.book.select() == str(view.tabs["mappings"])
                 assert view.next_button.cget("text") == "Check saved profile"
                 assert str(view.inspect_button.cget("state")) == "disabled"
-                def capture(name):
+                def capture(name, window=root):
                     root.update()
-                    x, y = root.winfo_rootx(), root.winfo_rooty()
-                    ImageGrab.grab(bbox=(x, y, x + root.winfo_width(), y + root.winfo_height())).save(evidence / name)
+                    if capture_images:
+                        from PIL import ImageGrab
+                        x, y = window.winfo_rootx(), window.winfo_rooty()
+                        box = (x, y, x + window.winfo_width(), y + window.winfo_height())
+                        ImageGrab.grab(bbox=box).save(evidence / name)
                 capture("mappings-full.png")
                 handle = view._handle_output
                 with patch.object(gui.threading, "Thread"):
@@ -84,17 +87,34 @@ def run():
                 root.update()
                 assert observed.kind.get() == "press"
                 assert "Hold f1.shift" in observed.result.get("1.0", "end")
+                assert "unknown" in observed.heading_label.cget("text")
                 observed.held.set("f1.shift")
                 observed.try_button.invoke()
                 assert "Eligible" in observed.result.get("1.0", "end")
                 assert "grid_1" in observed.details.get("1.0", "end")
+                # A completed chord is still inspectable after both buttons are up.
+                for code, kind, before in [
+                    ("shift", "press", []), ("grid_1", "press", ["f1.shift"]),
+                    ("grid_1", "release", ["f1.shift"]), ("shift", "release", ["f1.shift"]),
+                ]:
+                    line = f"device=f1 control={code} kind={kind} value={int(kind=='press')}"
+                    handle(("line", current_process, line + " held_before=" + json.dumps(before) + "\n"))
+                assert len(observed.history) == 1
+                view.input_inspect_button.invoke()
+                observed = view.inspector
+                root.update()
+                observed.recent.current(2)
+                observed.recent.event_generate("<<ComboboxSelected>>")
+                root.update()
+                assert observed.held.get() == "f1.shift"
+                assert observed.mapping["action"] == "script_slot"
+                assert "Eligible" in observed.result.get("1.0", "end")
                 observed.geometry("790x640+10+10")
                 root.update()
-                x, y = observed.winfo_rootx(), observed.winfo_rooty()
-                ImageGrab.grab(bbox=(x, y, x + observed.winfo_width(), y + observed.winfo_height())).save(evidence / "last-input-inspector.png")
+                capture("last-input-inspector.png", observed)
                 observed.geometry("580x480+10+10")
                 root.update()
-                for widget in (observed.heading_label, observed.show_json, observed.details, observed.try_button, observed.result):
+                for widget in (observed.heading_label, observed.recent, observed.show_json, observed.details, observed.try_button, observed.advance_button, observed.result):
                     assert widget.winfo_ismapped()
                     assert widget.winfo_rootx() >= observed.winfo_rootx()
                     assert widget.winfo_rootx() + widget.winfo_width() <= observed.winfo_rootx() + observed.winfo_width()
@@ -104,8 +124,15 @@ def run():
                 assert '"control": "grid_1"' in observed.details.get("1.0", "end")
                 observed.show_json.invoke()
                 root.update()
-                x, y = observed.winfo_rootx(), observed.winfo_rooty()
-                ImageGrab.grab(bbox=(x, y, x + observed.winfo_width(), y + observed.winfo_height())).save(evidence / "last-input-inspector-minimum.png")
+                capture("last-input-inspector-minimum.png", observed)
+                observed.clear_held()
+                observed.control.set("shift")
+                observed.kind.set("press")
+                observed.advance_button.invoke()
+                assert observed.held.get() == "f1.shift"
+                observed.control.set("grid_1")
+                observed.try_button.invoke()
+                assert "script_slot" in observed.result.get("1.0", "end")
                 observed.destroy()
                 handle(("line", current_process, "device=f1 control=unmapped_control kind=release value=0\n"))
                 view.input_inspect_button.invoke()
@@ -133,6 +160,17 @@ def run():
                 root.update()
                 assert root.focus_get() == view.mapping_search
                 capture("mappings-narrow.png")
+                view.show_tab("monitor")
+                root.update()
+                root.event_generate("<Control-f>")
+                root.update()
+                assert root.focus_get() == view.mapping_search
+                view.mapping_query.set("grid_1")
+                view.mapping_search.event_generate("<Return>")
+                root.update()
+                assert view.inspector.mapping["control"] == "grid_1"
+                view.inspector.destroy()
+                view.clear_mapping_filters()
                 view.book.select(view.tabs["layout"])
                 root.update()
                 assert view.canvas.xview()[1] < 1 and view.canvas.yview()[1] < 1
@@ -174,9 +212,7 @@ def run():
                 assert inspector.result.winfo_height() > 60
                 for widget in (inspector.details, inspector.try_button, inspector.result):
                     assert widget.winfo_y() + widget.winfo_height() <= inspector.winfo_height()
-                from PIL import ImageGrab
-                x, y = inspector.winfo_rootx(), inspector.winfo_rooty()
-                ImageGrab.grab(bbox=(x, y, x + inspector.winfo_width(), y + inspector.winfo_height())).save(evidence / "mapping-inspector.png")
+                capture("mapping-inspector.png", inspector)
                 inspector.destroy()
                 view.mapping_query.set("does-not-exist")
                 assert view.mapping_count.get() == "0 shown"
@@ -209,7 +245,7 @@ def run():
                 assert load_config(profile)["display_controls"]["brightness"]["minimum_percent"] == 13
                 assert not callback_errors, callback_errors
                 report = {"platform": sys.platform, "full_window": [width, height], "narrow_window": [860, 620], "tk": str(root.tk.call("info", "patchlevel")), "checks": ["clear next readiness action", "diagnostic exit zero does not claim hardware", "inspection and active control separated", "narrow full window visibility", "recover both search filters", "mapping link focus", "scrollable controller diagram", "mapping search and stable indices", "layered preview", "full script details", "invalid event recovery", "visible inspector layout", "empty search recovery", "cancel reload and close", "save and discard reload", "invalid draft preserves profile", "no subprocess operations", "no Tk callback errors"]}
-                report["checks"].extend(["last-input stale-process guard", "received input to offline inspector", "unmapped input explanation", "580x480 inspector header and controls contained", "Show JSON at minimum inspector size"])
+                report["checks"].extend(["Ctrl+F and Enter", "capture and inspect completed chord", "chain held state offline", "last-input stale-process guard", "received input to offline inspector", "unmapped input explanation", "580x480 inspector header and controls contained", "Show JSON at minimum inspector size"])
                 (evidence / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
                 print(json.dumps(report))
         finally:

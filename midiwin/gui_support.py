@@ -32,7 +32,9 @@ def mapping_rows(config: dict[str, Any], query: str = "", state: str = "All") ->
 
 def execute_command(command: list[str], timeout: float = 20) -> tuple[int | None, str]:
     try:
-        result = subprocess.run(command, text=True, capture_output=True, check=False, timeout=timeout)
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, text=True, errors="replace",
+                                capture_output=True, check=False, timeout=timeout,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return result.returncode, (result.stdout or "") + (result.stderr or "")
     except subprocess.TimeoutExpired:
         return None, f"Timed out after {timeout:g}s. Check the device or service and retry.\n"
@@ -40,7 +42,8 @@ def execute_command(command: list[str], timeout: float = 20) -> tuple[int | None
         return None, f"Could not run command: {error}\n"
 
 
-def save_profile(path: Path, value: dict[str, Any]) -> None:
+def save_profile(path: Path, value: dict[str, Any], *,
+                 original: bytes | None = None, create: bool = False) -> None:
     """Replace only a fully written profile; preserve original bytes on failure."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -48,11 +51,21 @@ def save_profile(path: Path, value: dict[str, Any]) -> None:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                          prefix="." + path.name + ".", suffix=".tmp", delete=False) as stream:
             temporary = Path(stream.name)
-            json.dump(value, stream, ensure_ascii=False, indent=2)
+            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if create:
+            # Windows rename fails if another writer already published the
+            # first profile. POSIX rename would overwrite, so use link there.
+            if os.name == "nt":
+                os.rename(temporary, path)
+            else:
+                os.link(temporary, path)
+        else:
+            if original is not None and path.read_bytes() != original:
+                raise ValueError("The profile changed while saving. Reload and retry.")
+            os.replace(temporary, path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

@@ -8,6 +8,8 @@ from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 from typing import Any
 
+from .input_history import ObservedInput
+from .script_slots import resolve_slot
 from .mapping_rules import SUPPORTS_PROFILES, preview_event
 
 
@@ -30,31 +32,13 @@ def mapping_details(config: dict[str, Any], mapping: dict[str, Any], raw: bool =
                   ("Model parameter", parameters, mapping.get("parameter"))]
     for label, container, key in references:
         if isinstance(container, dict) and isinstance(key, str) and key in container:
-            sections.append(label + "\n" + describe(container[key]))
+            definition = container[key]
+            if not raw and label == "Script slot" and isinstance(definition, dict):
+                plan = resolve_slot(config, key)
+                definition = {k: v for k, v in definition.items() if k != "command"}
+                definition["program" if plan.program else "status"] = plan.program or plan.warning
+            sections.append(label + "\n" + describe(definition))
     return "\n\n".join(sections)
-
-
-def _slot_warning(config: dict[str, Any], mapping: dict[str, Any]) -> str:
-    """Check the saved definition without resolving or executing a command."""
-    slots = config.get("script_slots", {})
-    slot = str(mapping.get("slot", ""))
-    if not slot:
-        return "Mapping has no script slot name"
-    if not isinstance(slots, dict):
-        return "Invalid script_slots section"
-    if slot not in slots:
-        return "Script slot is missing"
-    spec = slots[slot]
-    if not isinstance(spec, dict):
-        return "Invalid script slot definition"
-    if not spec.get("enabled", False):
-        return "Script slot is disabled"
-    command = spec.get("command")
-    if isinstance(command, str) and command.strip():
-        return ""
-    if isinstance(command, list) and command and isinstance(command[0], str) and command[0].strip():
-        return ""
-    return "Script slot needs a command or a list starting with a program name"
 
 
 def preview_text(report: dict[str, Any], config: dict[str, Any] | None = None) -> str:
@@ -63,7 +47,7 @@ def preview_text(report: dict[str, Any], config: dict[str, Any] | None = None) -
     heading = f"{eligible} eligible mapping(s) for {report['control']}"
     if report["profile"]:
         heading += f" · profile {report['profile']}"
-    lines = [heading, "Routing only: no actions run. Values, timing and device response are not simulated.", ""]
+    lines = [heading + " · no actions run"]
     if not decisions:
         lines.append("No mappings for this device/control. Check its spelling or select a mapping from the list.")
     for index, mapping, reasons in decisions:
@@ -73,30 +57,41 @@ def preview_text(report: dict[str, Any], config: dict[str, Any] | None = None) -
             action += ":" + str(detail)
         status = "; ".join(reasons) if reasons else "Eligible"
         if config is not None and mapping.get("action") == "script_slot":
-            warning = _slot_warning(config, mapping)
+            warning = resolve_slot(config, str(mapping.get("slot", ""))).warning
             if warning:
                 status += " · " + warning
         lines.append(f"#{index + 1} {action} — {status}")
     if eligible > 1:
         lines.append("\nEvery eligible mapping is routed, in profile order.")
+    lines.append("Held after event: " + (", ".join(report["held_after"]) or "none"))
     return "\n".join(lines)
+
+
+def preferred_mapping(report: dict[str, Any], kind: str) -> dict[str, Any] | None:
+    """Prefer a match over the first listed (possibly disabled or blocked) layer."""
+    decisions = report["decisions"]
+    for _, mapping, reasons in decisions:
+        if not reasons:
+            return mapping
+    for _, mapping, _ in decisions:
+        if mapping.get("kind") == kind:
+            return mapping
+    return decisions[0][1] if decisions else None
 
 
 class MappingInspector(tk.Toplevel):
     def __init__(self, parent: tk.Misc, config: dict[str, Any], index: int | None = None,
-                 event: tuple[str, str, str] | None = None):
+                 history: tuple[ObservedInput, ...] = ()):
         super().__init__(parent)
         self.title("Inspect mapping · offline")
         self.geometry("790x640")
         self.minsize(580, 480)
         self.config_snapshot = copy.deepcopy(config)
-        if event is not None:
-            report = preview_event(self.config_snapshot, *event)
-            decisions = report["decisions"]
-            index = next((i for i, m, _ in decisions if m.get("kind") == event[2]), decisions[0][0] if decisions else None)
-        mapping = self.config_snapshot["mappings"][index] if index is not None else {"device": event[0], "control": event[1], "kind": event[2]}
-        self.unmapped_input = index is None
-        self.mapping = mapping
+        self.history = history
+        self.logical_control = None
+        self.logical_held = None
+        self.unmapped_input = False
+        self.mapping = mapping = self.config_snapshot["mappings"][index] if index is not None else {}
         self.raw = tk.BooleanVar(value=False)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
@@ -104,20 +99,25 @@ class MappingInspector(tk.Toplevel):
         heading = ttk.Frame(self, padding=10)
         heading.grid(sticky="ew")
         heading.columnconfigure(0, weight=1)
-        self.heading_label = ttk.Label(heading, text="Last received input · offline rehearsal. Set held controls below; they were not captured." if event else "Inspect, then try its routing without a controller.", wraplength=400)
+        self.heading_label = ttk.Label(heading, text="Offline rehearsal · actions off", wraplength=400)
         self.heading_label.grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.show_json = ttk.Checkbutton(heading, text="Show JSON", variable=self.raw, command=self.show_details)
         self.show_json.grid(row=0, column=1, sticky="ne")
         heading.bind("<Configure>", lambda e: self.heading_label.configure(wraplength=max(120, e.width - self.show_json.winfo_reqwidth() - 28)))
-        self.details = ScrolledText(self, height=9, wrap="word", font="TkFixedFont")
+        if history:
+            entries = [f"{i + 1}. {item.summary}" for i, item in enumerate(history)]
+            self.recent = ttk.Combobox(heading, values=entries, state="readonly", width=28)
+            self.recent.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+            self.recent.current(0)
+            self.recent.bind("<<ComboboxSelected>>", self.select_input)
+        self.details = ScrolledText(self, height=8, wrap="word", font="TkFixedFont")
         self.details.grid(row=1, column=0, sticky="nsew", padx=10)
-        self.show_details()
-        form = ttk.LabelFrame(self, text="Try an event · loaded profile snapshot", padding=8)
+        form = ttk.LabelFrame(self, text="Try an event · console profile at start" if history else "Try an event · loaded profile", padding=6)
         form.grid(row=2, column=0, sticky="ew", padx=10, pady=8)
         form.columnconfigure(1, weight=1)
-        self.device = tk.StringVar(value=event[0] if event else str(mapping.get("device", "f1")))
-        self.control = tk.StringVar(value=event[1] if event else str(mapping.get("control", "")))
-        self.kind = tk.StringVar(value=event[2] if event else str(mapping.get("kind", "press")))
+        self.device = tk.StringVar(value=str(mapping.get("device", "f1")))
+        self.control = tk.StringVar(value=str(mapping.get("control", "")))
+        self.kind = tk.StringVar(value=str(mapping.get("kind", "press")))
         self.held = tk.StringVar(value="")
         self.profile = tk.StringVar(value=str(config.get("active_profile", "")))
         devices = sorted({str(m.get("device", "")) for m in config.get("mappings", []) if isinstance(m, dict)})
@@ -134,13 +134,57 @@ class MappingInspector(tk.Toplevel):
             ttk.Label(form, text="Profile").grid(row=next_row, column=0, sticky="w")
             ttk.Entry(form, textvariable=self.profile).grid(row=next_row, column=1, sticky="ew")
             next_row += 1
-        ttk.Label(form, text="Held controls: e.g. f1.shift, x1.hotcue. Leave blank for none.").grid(row=next_row, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        self.try_button = ttk.Button(self, text="Try event", command=self.preview)
-        self.try_button.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 6))
+        actions = ttk.Frame(self)
+        actions.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 6))
+        self.try_button = ttk.Button(actions, text="Try event", command=self.preview)
+        self.try_button.pack(side="left")
+        self.advance_button = ttk.Button(actions, text="Carry held state forward", command=self.advance)
+        self.advance_button.pack(side="left", padx=6)
+        ttk.Button(actions, text="Clear held", command=self.clear_held).pack(side="left")
         self.result = ScrolledText(self, height=7, wrap="word", font="TkDefaultFont")
         self.result.grid(row=4, column=0, sticky="nsew", padx=10, pady=(0, 10))
         self.bind("<Escape>", lambda _event: self.destroy())
-        self.bind("<Return>", lambda _event: self.preview())
+        self.bind("<Return>", self.try_from_field)
+        if history:
+            self.select_input()
+            self.recent.focus_set()
+        else:
+            self.heading_label.configure(text="Offline · enter held controls such as f1.shift or x1.hotcue")
+            self.logical_control = (self.device.get(), self.control.get())
+            self.show_details()
+            self.preview()
+
+    def try_from_field(self, event: tk.Event) -> str:
+        # Keep Return on buttons from triggering an unrelated second preview.
+        if isinstance(event.widget, (ttk.Button, ttk.Checkbutton)):
+            event.widget.invoke()
+        else:
+            self.preview()
+        return "break"
+
+    def select_input(self, _event: tk.Event | None = None) -> None:
+        event = self.history[self.recent.current()]
+        self.device.set(event.device)
+        self.control.set(event.control)
+        self.kind.set(event.kind)
+        self.held.set(event.held_text)
+        self.profile.set(str(self.config_snapshot.get("active_profile", "")))
+        self.logical_control = (event.device, event.control)
+        self.logical_held = event.held_text
+        context = "held state captured" if event.held_before is not None else "held state unknown · edit below"
+        self.heading_label.configure(text="Recent inputs · newest first · " + context)
+        self.preview(select_mapping=True)
+
+    def advance(self) -> None:
+        report = self.preview()
+        if report is not None:
+            self.logical_held = ", ".join(report["held_after"])
+            self.held.set(self.logical_held)
+            self._write(self.result, "Held state carried forward. Choose the next event and press Try event.\n"
+                        + ("Held: " + (self.logical_held or "none")))
+
+    def clear_held(self) -> None:
+        self.held.set("")
         self.preview()
 
     @staticmethod
@@ -151,13 +195,24 @@ class MappingInspector(tk.Toplevel):
         widget.configure(state="disabled")
 
     def show_details(self) -> None:
-        prefix = "This received control has no mapping in the loaded profile.\n\n" if self.unmapped_input else ""
+        prefix = "This control has no mapping in this profile.\n\n" if self.unmapped_input else ""
         self._write(self.details, prefix + mapping_details(self.config_snapshot, self.mapping, self.raw.get()))
 
-    def preview(self) -> None:
+    def preview(self, *, select_mapping: bool = False) -> dict[str, Any] | None:
         try:
-            report = preview_event(self.config_snapshot, self.device.get(), self.control.get(), self.kind.get(), self.held.get(), self.profile.get())
-            text = preview_text(report, self.config_snapshot)
+            report = preview_event(
+                self.config_snapshot, self.device.get(), self.control.get(),
+                self.kind.get(), self.held.get(), self.profile.get(),
+            )
+            if select_mapping:
+                selected = preferred_mapping(report, self.kind.get())
+                self.unmapped_input = selected is None
+                self.mapping = selected or {
+                    "device": self.device.get(), "control": self.control.get(), "kind": self.kind.get()
+                }
+                self.show_details()
+            self._write(self.result, preview_text(report, self.config_snapshot))
+            return report
         except (ValueError, TypeError, AttributeError, KeyError) as error:
-            text = f"Could not preview: {error}"
-        self._write(self.result, text)
+            self._write(self.result, f"Could not preview: {error}")
+            return None

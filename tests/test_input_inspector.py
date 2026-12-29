@@ -7,7 +7,9 @@ class InputInspectorTests(unittest.TestCase):
     def view(self):
         view = gui.MidiWinGui.__new__(gui.MidiWinGui)
         view.process = object()
-        view.last_input = None
+        view.history = gui.InputHistory()
+        view.config = {"mappings": []}
+        view.input_config = view.config
         view.last_input_text = Mock()
         view.input_inspect_button = Mock()
         view._append = Mock()
@@ -33,17 +35,18 @@ class InputInspectorTests(unittest.TestCase):
         view = self.view()
         view.root = Mock()
         view.config = {"mappings": [{"device": "f1", "control": "grid_1", "kind": "press", "action": "volume", "enabled": False}]}
-        view.last_input = ("f1", "grid_1", "release")
+        view.input_config = view.config
+        view.receive_input("device=f1 control=grid_1 kind=release value=0")
         with patch.object(gui, "MappingInspector") as inspector, patch.object(gui.subprocess, "Popen") as start, patch.object(gui.subprocess, "run") as run:
             view.inspect_last_input()
-            inspector.assert_called_once_with(view.root, view.config, event=("f1", "grid_1", "release"))
+            inspector.assert_called_once_with(view.root, view.config, history=tuple(view.history.events))
             start.assert_not_called()
             run.assert_not_called()
             self.assertFalse(view.config["mappings"][0]["enabled"])
 
     def test_restart_clears_last_input_and_disabled_action_is_a_noop(self):
         view = self.view()
-        view.last_input = ("f1", "grid_1", "press")
+        view.receive_input("device=f1 control=grid_1 kind=press value=1")
         view.clear_last_input()
         self.assertIsNone(view.last_input)
         view.input_inspect_button.configure.assert_called_with(state="disabled")

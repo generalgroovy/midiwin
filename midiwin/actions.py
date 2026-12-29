@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .script_slots import resolve_slot
+
 import ctypes
 import os
 import subprocess
@@ -112,6 +114,10 @@ class ActionDispatcher:
             return True
         except Exception as primary:
             self._log(f"screen_brightness_control failed: {primary}")
+            # WMI cannot address the selected screen. Never change a different one.
+            if display is not None:
+                self._log("WMI fallback skipped because a specific display was selected.")
+                return False
 
         command = [
             "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
@@ -159,20 +165,21 @@ class ActionDispatcher:
             path.write_text(f"{value}\n", encoding="utf-8")
 
     def _run_script_slot(self, slot: str) -> None:
-        spec = self.config.get("script_slots", {}).get(slot, {})
-        if not spec.get("enabled", False):
-            self._log(f"script slot disabled: {slot}")
+        plan = resolve_slot(self.config, slot)
+        if plan.command is None:
+            self._log(f"slot={slot} {plan.warning}")
             return
-        command = spec.get("command")
-        self._log(f"action=script_slot slot={slot} command={command}")
+        self._log(f"action=script_slot slot={slot} program={plan.program}")
         if self.dry_run:
             return
-        if isinstance(command, str):
-            subprocess.Popen(["powershell.exe", "-NoProfile", "-Command", command])
-        elif isinstance(command, list):
-            subprocess.Popen([os.path.expandvars(str(v)) for v in command])
+        if isinstance(plan.command, str):
+            argv = ["powershell.exe", "-NoProfile", "-Command", plan.command]
         else:
-            raise ValueError(f"invalid command for slot {slot}")
+            argv = [os.path.expandvars(v) for v in plan.command]
+        try:
+            subprocess.Popen(argv)
+        except (OSError, ValueError):
+            self._log(f"Could not start script slot {slot}. Check its program and arguments.")
 
     def dispatch(self, mapping: dict[str, Any], event: ControlEvent) -> None:
         action = str(mapping["action"])

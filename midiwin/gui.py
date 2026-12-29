@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import queue
-import re
 import subprocess
 import sys
 import threading
@@ -11,11 +10,38 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any
 
-from .common import APP_DIR, load_config, validate_config
+from .common import APP_DIR, DEFAULT_CONFIG, display_values, load_config, parse_profile, validate_config
 from .gui_support import execute_command, mapping_rows, save_profile
+from .input_history import InputHistory
 from .mapping_inspector import MappingInspector
+from .runtime import runtime_info, stop_runtime
 
-EVENT_RE = re.compile(r"device=(\w+) control=([^ ]+).*kind=([^ ]+).*value=(-?\d+)")
+
+
+class WholeNumberVar(tk.IntVar):
+    """Tk's IntVar silently truncates fractional input in editable spinboxes."""
+
+    def get(self) -> int:
+        try:
+            return int(str(tk.Variable.get(self)))
+        except ValueError as error:
+            raise ValueError("Enter a whole number for each numeric display setting.") from error
+
+
+def checked_profile(path: Path | None) -> tuple[dict[str, Any], bool]:
+    """Only a first launch without an explicit profile can use the template."""
+    try:
+        config = load_config(path or APP_DIR / "config.json")
+        using_defaults = False
+    except FileNotFoundError:
+        if path is not None:
+            raise
+        config = load_config(DEFAULT_CONFIG)
+        using_defaults = True
+    errors = validate_config(config)
+    if errors:
+        raise ValueError("\n".join(errors))
+    return config, using_defaults
 
 
 def _mapping_index(config: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
@@ -152,14 +178,16 @@ class ControllerCanvas(tk.Canvas):
 
 
 class MidiWinGui:
-    def __init__(self, root: tk.Tk, config_path: Path | None = None):
+    def __init__(self, root: tk.Tk, config_path: Path | None = None, *,
+                 profile: tuple[dict[str, Any], bool] | None = None):
         self.root = root
         self.root.title("MIDIWIN Controller Console")
         self.requested_config_path = config_path.resolve() if config_path is not None else None
         self.config_path = self.requested_config_path or APP_DIR / "config.json"
-        self.config = load_config(self.requested_config_path)
+        self.config, self.using_defaults = profile or checked_profile(self.requested_config_path)
         self.process: subprocess.Popen[str] | None = None
-        self.resume_runtime = False
+        self.resume_command: list[str] | None = None
+        self.start_pending = False
         self.output_queue: queue.Queue = queue.Queue()
         self.detection = "Devices not checked"
         self.command_serial = 0
@@ -275,37 +303,46 @@ class MidiWinGui:
             self.start_process(["--monitor"])
 
     def build_input_link(self, parent: ttk.Frame) -> None:
-        self.last_input = None
+        self.history = InputHistory()
+        self.input_config = self.config
         self.last_input_text = tk.StringVar(value="No input received in this console session.")
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(0, 8))
-        self.input_inspect_button = ttk.Button(row, text="Inspect last input", state="disabled", command=self.inspect_last_input)
+        self.input_inspect_button = ttk.Button(
+            row, text="Inspect recent inputs", state="disabled", command=self.inspect_last_input
+        )
         self.input_inspect_button.pack(side="right", padx=(8, 0))
         ttk.Label(row, textvariable=self.last_input_text, wraplength=580).pack(side="left", fill="x", expand=True)
 
-    def clear_last_input(self) -> None:
-        self.last_input = None
-        if hasattr(self, "last_input_text"):
-            self.last_input_text.set("Waiting for input from this console process.")
-            self.input_inspect_button.configure(state="disabled")
+    @property
+    def last_input(self) -> tuple[str, str, str] | None:
+        if not self.history.events:
+            return None
+        latest = self.history.events[0]
+        return latest.device, latest.control, latest.kind
 
-    def receive_input(self, match: re.Match) -> None:
-        device, control, kind, value = match.groups()
-        if kind not in {"press", "release", "relative", "absolute"}:
+    def clear_last_input(self) -> None:
+        # Reload replaces self.config. Keep the console's original view for this session.
+        self.input_config = self.config
+        self.history.events.clear()
+        self.last_input_text.set("Waiting for input from this console process.")
+        self.input_inspect_button.configure(state="disabled")
+
+    def receive_input(self, line: str) -> None:
+        event = self.history.record(line)
+        if event is None:
             return
-        self.last_input = (device, control, kind)
-        if hasattr(self, "last_input_text"):
-            self.last_input_text.set(f"Last received: {device}.{control} · {kind} · value {value}")
-            self.input_inspect_button.configure(state="normal")
+        self.last_input_text.set("Last received: " + event.summary)
+        self.input_inspect_button.configure(state="normal")
+        self.canvas.flash(event.device, event.control)
 
     def inspect_last_input(self) -> None:
-        event = getattr(self, "last_input", None)
-        if event is None:
+        if not self.history.events:
             return
         previous = getattr(self, "inspector", None)
         if previous is not None and previous.winfo_exists():
             previous.destroy()
-        self.inspector = MappingInspector(self.root, self.config, event=event)
+        self.inspector = MappingInspector(self.root, self.input_config, history=tuple(self.history.events))
 
     def set_session_status(self, text: str) -> None:
         if hasattr(self, "session_status"):
@@ -313,9 +350,9 @@ class MidiWinGui:
 
     def _build_settings(self, parent: ttk.Frame) -> None:
         ttk.Label(parent, text=f"Profile: {self.config_path}", wraplength=780).grid(row=9, column=0, columnspan=3, sticky="w", pady=8)
-        display = self.config.setdefault("display_controls", {}).setdefault("brightness", {})
-        self.brightness_display = tk.StringVar(value=str(display.get("display", "")))
-        self.min_brightness = tk.IntVar(value=int(display.get("minimum_percent", 1)))
+        display = display_values(self.config)
+        self.brightness_display = tk.StringVar(value=display["display"])
+        self.min_brightness = WholeNumberVar(value=display["minimum_percent"])
         ttk.Label(parent, text="Screen brightness", font=("Segoe UI", 12, "bold")).grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
         ttk.Label(parent, text="Display index/name (blank = all)").grid(row=1, column=0, sticky="w")
@@ -444,38 +481,75 @@ class MidiWinGui:
         scroll.pack(side="right", fill="y")
         self.log.configure(yscrollcommand=scroll.set)
 
-    def python_command(self) -> list[str]:
-        command = [sys.executable, "-m", "midiwin"]
-        if self.requested_config_path is not None:
-            command += ["--config", str(self.requested_config_path)]
+    @staticmethod
+    def controller_command(profile: Path | None) -> list[str]:
+        if getattr(sys, "frozen", False):
+            command = [sys.executable, "--midiwin-cli"]
+        else:
+            command = [sys.executable, "-m", "midiwin"]
+        if profile is not None:
+            command += ["--config", str(profile)]
         return command
+
+    def python_command(self) -> list[str]:
+        return self.controller_command(self.requested_config_path)
 
     def start_process(self, arguments: list[str]) -> None:
         self.show_tab("monitor")
-        self.clear_last_input()
-        restore_previous = self.resume_runtime
-        self.stop_process(resume=False)
-        self.resume_runtime = restore_previous
-        command = self.python_command() + arguments
-        self._append("$ " + subprocess.list2cmdline(command) + "\n")
+        if self.start_pending or not self.stop_process(resume=False):
+            return
+        self.start_pending = True
+        self.set_session_status("Checking the saved profile and background runtime…")
+        threading.Thread(target=self.prepare_process, args=(arguments,), daemon=True).start()
+
+    def prepare_process(self, arguments: list[str]) -> None:
+        """Check the profile before asking the previous active session to stop."""
+        resume = self.resume_command
         try:
-            status = subprocess.run(self.python_command() + ["--runtime-status"], stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, check=False, timeout=5).returncode == 0
-            if status:
-                subprocess.run(self.python_command() + ["--stop-runtime"], check=True, timeout=5,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.resume_runtime = (status or restore_previous) and bool(arguments)
+            config = load_config(self.requested_config_path)
+            errors = validate_config(config)
+            if errors:
+                raise ValueError("\n".join(errors))
+            marker = APP_DIR / "runtime.pid"
+            previous = runtime_info(marker)
+            if previous:
+                if previous["mode"] != "active":
+                    raise RuntimeError("Another monitor or dry run is open. Stop it in its own console.")
+                profile = Path(previous["config"]) if previous["config"] else None
+                if not stop_runtime(marker, expected_pid=previous["pid"]):
+                    raise RuntimeError("The previous runtime changed. Please retry.")
+                # The paused runtime may use a different profile from this console.
+                resume = self.controller_command(profile)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.output_queue.put(("prepared", arguments, resume, None, str(error)))
+            return
+        self.output_queue.put(("prepared", arguments, resume, config, None))
+
+    def launch_process(self, arguments: list[str], resume: list[str] | None,
+                       config: dict[str, Any] | None, error: str | None) -> None:
+        self.start_pending = False
+        self.resume_command = resume
+        command = self.python_command() + arguments
+        try:
+            if error is not None or config is None:
+                raise RuntimeError(error or "Could not read the profile")
+            self._append("$ " + subprocess.list2cmdline(command) + "\n")
             process = subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, bufsize=1)
-        except (OSError, subprocess.SubprocessError) as error:
-            self.status.set("Could not start; use Stop to restore runtime" if self.resume_runtime else "Could not start; see Monitor & runtime")
-            self._append(f"Could not start: {error}\n")
-            self.set_session_status("Console process could not start" + (" · Stop restores background runtime" if self.resume_runtime else " · see log"))
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, errors="replace", bufsize=1,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            self.status.set("Could not start; see Monitor & runtime")
+            self._append(f"Could not start: {exc}\n")
+            self.set_session_status("Console process could not start" + (" · Stop restores background runtime" if resume else " · see log"))
             return
         self.process = process
+        self.clear_last_input()
+        self.input_config = config
+        if not arguments:
+            self.resume_command = None
         mode = "Read-only input" if "--monitor" in arguments else "Dry-run mappings" if "--dry-run" in arguments else "Active mappings"
-        self.set_session_status(mode + " running · " + ("mapped actions off" if arguments else "controls your desktop") + (" · background resumes on Stop" if self.resume_runtime else ""))
+        self.set_session_status(mode + " running · " + ("mapped actions off" if arguments else "controls your desktop") + (" · background resumes on Stop" if self.resume_command else ""))
         threading.Thread(target=self._read_process, args=(process,), daemon=True).start()
         self.status.set("Running " + (" ".join(arguments) or "active runtime"))
 
@@ -506,10 +580,13 @@ class MidiWinGui:
             code = process.wait()
         except (OSError, ValueError) as error:
             self.output_queue.put(("line", process, f"Read error: {error}\n"))
-            code = -1
+            code = process.wait()  # A broken log pipe does not establish process exit.
         self.output_queue.put(("stopped", process, code))
 
     def _handle_output(self, item: tuple) -> None:
+        if item[0] == "prepared":
+            self.launch_process(*item[1:])
+            return
         if item[0] == "command":
             _, token, arguments, code, text = item
             self._append(text)
@@ -528,15 +605,12 @@ class MidiWinGui:
             return
         if item[0] == "stopped":
             self.process = None
-            self.set_session_status(f"Console process ended (exit {value})" + (" · Stop restores background runtime" if getattr(self, "resume_runtime", False) else " · mapped actions off"))
+            self.set_session_status(f"Console process ended (exit {value})" + (" · Stop restores background runtime" if getattr(self, "resume_command", None) else " · see log"))
             self.status.set(f"Process stopped (exit {value})")
             self._append(f"[process stopped: exit {value}]\n")
             return
         self._append(value)
-        match = EVENT_RE.search(value)
-        if match:
-            self.receive_input(match)
-            self.canvas.flash(match.group(1), match.group(2))
+        self.receive_input(value)
 
     def _drain_output(self) -> None:
         try:
@@ -554,48 +628,72 @@ class MidiWinGui:
         self.log.see("end")
         self.log.configure(state="disabled")
 
-    def stop_process(self, resume: bool = True) -> None:
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
+    def stop_process(self, resume: bool = True) -> bool:
+        if self.start_pending:
+            self.status.set("Runtime check in progress · retry shortly")
+            return False
+        try:
+            if self.process and self.process.poll() is None:
+                # This handle is always a child launched by this console.
+                self.process.terminate()
                 self.process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
+        except (OSError, subprocess.SubprocessError) as error:
+            self._append(f"Could not stop console process: {error}\n")
+            self.set_session_status("Stop failed · retry Stop before closing")
+            return False
         self.process = None
-        if resume and self.resume_runtime:
+        if not resume:
+            return True
+        if self.resume_command:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
-                subprocess.Popen(self.python_command(), cwd=Path(__file__).resolve().parents[1],
+                subprocess.Popen(self.resume_command, cwd=Path(__file__).resolve().parents[1],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 stdin=subprocess.DEVNULL, creationflags=creationflags)
-            except OSError as error:
+                                 stdin=subprocess.DEVNULL, creationflags=creationflags,
+                                 env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+            except (OSError, subprocess.SubprocessError) as error:
                 self._append(f"Could not restore runtime: {error}\n")
                 self.status.set("Could not restore runtime; retry Stop")
                 self.set_session_status("Background restore failed · retry Stop")
-                return
-        self.set_session_status("Previous background runtime launched" if resume and self.resume_runtime else "Console process stopped · background runtime status not checked")
-        self.resume_runtime = False
+                return False
+        self.set_session_status("Previous background runtime launched" if self.resume_command else "Console process stopped · background runtime status not checked")
+        self.resume_command = None
         self.status.set("Stopped")
+        return True
 
     def save_settings(self) -> bool:
         try:
-            minimum = int(self.min_brightness.get())
-            if not 0 <= minimum <= 100:
-                raise ValueError("Minimum brightness must be between 0 and 100%.")
-            raw = load_config(self.requested_config_path)
-            controls = raw.setdefault("display_controls", {}).setdefault("brightness", {})
-            value = self.brightness_display.get().strip()
-            controls["display"] = int(value) if value.isdigit() else value
-            controls["minimum_percent"] = minimum
+            create = self.requested_config_path is None and self.using_defaults
+            if create and self.config_path.exists():
+                raise ValueError("Another profile was created. Reload before reapplying your edit.")
+            original = None if create else self.config_path.read_bytes()
+            raw = load_config(DEFAULT_CONFIG) if original is None else parse_profile(original)
+            baseline, current = display_values(self.config), display_values(raw)
+            draft = {"display": self.brightness_display.get(),
+                     "minimum_percent": int(self.min_brightness.get())}
+            changed = False
+            # Preserve unrelated edits made in another editor since the last reload.
+            for key, value in draft.items():
+                if key == "display" and value != baseline[key]:
+                    value = value.strip()
+                if value == baseline[key] or value == current[key]:
+                    continue
+                if current[key] != baseline[key]:
+                    raise ValueError(f"Brightness {key} changed on disk. Reload before reapplying your edit.")
+                controls = raw.setdefault("display_controls", {}).setdefault("brightness", {})
+                controls[key] = int(value) if key == "display" and value.isdecimal() else value
+                changed = True
             errors = validate_config(raw)
             if errors:
                 raise ValueError("\n".join(errors))
-            save_profile(self.config_path, raw)
+            if changed or create:
+                save_profile(self.config_path, raw, original=original, create=create)
+                self.using_defaults = False
             if self.reload(confirm=False):
                 self.status.set("Configuration saved")
                 return True
-        except Exception as exc:
-            messagebox.showerror("MIDIWIN", str(exc))
+        except (OSError, ValueError, TypeError, tk.TclError) as error:
+            messagebox.showerror("Could not save configuration", str(error))
         return False
 
     def open_config(self) -> None:
@@ -614,23 +712,18 @@ class MidiWinGui:
         if confirm and not self.confirm_settings("reloading"):
             return False
         try:
-            candidate = load_config(self.requested_config_path)
-            errors = validate_config(candidate)
-            if errors:
-                raise ValueError("\n".join(errors))
-            display = candidate.get("display_controls", {}).get("brightness", {})
-            minimum = int(display.get("minimum_percent", 1))
-            if not 0 <= minimum <= 100:
-                raise ValueError("Minimum brightness must be between 0 and 100%.")
+            allow_defaults = self.requested_config_path is None and self.using_defaults
+            candidate, using_defaults = checked_profile(None if allow_defaults else self.config_path)
+            display = display_values(candidate)
         except (OSError, ValueError, TypeError, AttributeError) as error:
             messagebox.showerror("Invalid configuration", str(error))
             return False
         self.config = candidate
+        self.using_defaults = using_defaults
         self.profile_check = "unchecked"
         self.validation_serial = 0
-        selected_display = display.get("display", "")
-        self.brightness_display.set("" if selected_display is None else str(selected_display))
-        self.min_brightness.set(minimum)
+        self.brightness_display.set(display["display"])
+        self.min_brightness.set(display["minimum_percent"])
         self.canvas.config_data = self.config
         self.canvas.redraw()
         self._fill_mappings()
@@ -692,17 +785,13 @@ class MidiWinGui:
         return self.save_settings() if choice else True
 
     def close(self) -> None:
-        if self.confirm_settings("closing"):
-            self.stop_process()
+        if self.confirm_settings("closing") and self.stop_process():
             self.root.destroy()
 
 
 def main(config_path: Path | None = None) -> int:
     try:
-        config = load_config(config_path)
-        errors = validate_config(config)
-        if errors:
-            raise ValueError("\n".join(errors))
+        profile = checked_profile(config_path)
     except (OSError, ValueError) as error:
         print(f"Configuration error: {error}", file=sys.stderr)
         return 1
@@ -711,7 +800,7 @@ def main(config_path: Path | None = None) -> int:
         ttk.Style(root).theme_use("vista")
     except tk.TclError:
         pass
-    MidiWinGui(root, config_path)
+    MidiWinGui(root, config_path, profile=profile)
     root.mainloop()
     return 0
 
