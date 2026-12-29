@@ -81,7 +81,7 @@ def preferred_mapping(report: dict[str, Any], kind: str) -> dict[str, Any] | Non
 
 class MappingInspector(tk.Toplevel):
     def __init__(self, parent: tk.Misc, config: dict[str, Any], index: int | None = None,
-                 history: tuple[ObservedInput, ...] = ()):
+                 history: tuple[ObservedInput, ...] = (), target: tuple[str, str, str] | None = None):
         super().__init__(parent)
         self.title("Inspect mapping · offline")
         self.geometry("790x640")
@@ -92,6 +92,8 @@ class MappingInspector(tk.Toplevel):
         self.logical_held = None
         self.unmapped_input = False
         self.mapping = mapping = self.config_snapshot["mappings"][index] if index is not None else {}
+        if target:
+            mapping = {"device": target[0], "control": target[1], "kind": target[2]}
         self.raw = tk.BooleanVar(value=False)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
@@ -151,8 +153,11 @@ class MappingInspector(tk.Toplevel):
         else:
             self.heading_label.configure(text="Offline · enter held controls such as f1.shift or x1.hotcue")
             self.logical_control = (self.device.get(), self.control.get())
-            self.show_details()
-            self.preview()
+            if target:
+                self.preview(select_mapping=True)
+            else:
+                self.show_details()
+                self.preview()
 
     def try_from_field(self, event: tk.Event) -> str:
         # Keep Return on buttons from triggering an unrelated second preview.

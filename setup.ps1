@@ -71,11 +71,13 @@ if (-not (Test-Path $Config)) {
 }
 
 $ActiveLauncher = Join-Path $ConfigDir "start-midiwin.cmd"
+if (-not $NoStartup) {
 @"
 @echo off
 cd /d "$Repo"
 "$Python" -m midiwin
 "@ | Set-Content -Encoding ASCII $ActiveLauncher
+}
 
 $GuiLauncher = Join-Path $ConfigDir "start-midiwin-gui.cmd"
 @"

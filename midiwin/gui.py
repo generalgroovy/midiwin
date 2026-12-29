@@ -6,15 +6,16 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import uuid
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import font, messagebox, ttk
 from typing import Any
 
 from .common import APP_DIR, DEFAULT_CONFIG, display_values, load_config, parse_profile, validate_config
 from .gui_support import execute_command, mapping_rows, save_profile
 from .input_history import InputHistory
 from .mapping_inspector import MappingInspector
-from .runtime import runtime_info, stop_runtime
+from .runtime import request_stop, runtime_info, stop_runtime
 
 
 
@@ -59,6 +60,51 @@ class ControllerCanvas(tk.Canvas):
         self.items: dict[str, int] = {}
         self.normal_fill: dict[int, str] = {}
         self.bind("<Configure>", lambda _event: self.redraw())
+        self.caption_font = font.nametofont("TkSmallCaptionFont").copy()
+        self.caption_font.configure(size=8, weight="normal")
+        self.bind("<Motion>", self.hover)
+        self.bind("<Leave>", lambda _event: self.show_hint(None))
+        self.hint = tk.StringVar()
+        self.show_hint(None)
+
+    def pointed_control(self) -> tuple[str, str] | None:
+        for tag in self.gettags("current"):
+            if tag in self.items:
+                device, control = tag.split(".", 1)
+                return device, control
+        return None
+
+    def hover(self, _event: tk.Event) -> None:
+        self.show_hint(self.pointed_control())
+
+    def show_hint(self, key: tuple[str, str] | None) -> None:
+        self.configure(cursor="hand2" if key else "")
+        if key is None:
+            self.hint.set("Click a control to inspect it offline. Use Ctrl+F to find a mapping by keyboard.")
+            return
+        mapping = self.mapping_lookup.get(key, {})
+        detail = str(mapping.get("action", "No enabled mapping"))
+        self.hint.set(f"{key[0]}.{key[1]}  ·  {detail}  ·  Click to inspect all layers")
+
+    def draw_labels(self, item: int, key: str, label: str, action: str) -> None:
+        # Keep captions within their column. Pad labels sit inside the pad because
+        # the narrow gap between rows cannot accommodate a full line of text.
+        x1, y1, x2, y2 = self.coords(item)
+        is_pad = ".grid_" in key
+        x, y = (x1 + x2) / 2, (y1 + y2) / 2
+        width = x2 - x1 - 4 if is_pad or key.startswith(("f1.play", "f1.reverse", "f1.shift")) else 84
+        text = action.replace("_", " ")
+        if self.caption_font.measure(text) > width:
+            text = text[:20]
+            while text and self.caption_font.measure(text + "…") > width:
+                text = text[:-1]
+            text += "…"
+        self.addtag_withtag(key, item)
+        self.create_text(x, y - 7 if is_pad else y, text=label, tags=(key,),
+                         fill="#f2f4f8", font="TkSmallCaptionFont")
+        self.create_text(x, y + 7 if is_pad else y2 + 9, text=text, tags=(key,),
+                         fill="#c5d0dc", font=self.caption_font)
+        self.items[key] = item
 
     def _add_control(self, device: str, control: str, x1: float, y1: float,
                      x2: float, y2: float, label: str, oval: bool = False) -> None:
@@ -67,11 +113,7 @@ class ControllerCanvas(tk.Canvas):
         fill = "#292d33" if action != "unmapped" else "#202327"
         maker = self.create_oval if oval else self.create_rectangle
         item = maker(x1, y1, x2, y2, fill=fill, outline="#7b8794", width=1)
-        self.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=label,
-                         fill="#f2f4f8", font=("Segoe UI", 8))
-        self.create_text((x1 + x2) / 2, y2 + 10, text=action[:22],
-                         fill="#9aa6b2", font=("Segoe UI", 7))
-        self.items[f"{device}.{control}"] = item
+        self.draw_labels(item, f"{device}.{control}", label, action)
         self.normal_fill[item] = fill
 
     def redraw(self) -> None:
@@ -188,6 +230,7 @@ class MidiWinGui:
         self.process: subprocess.Popen[str] | None = None
         self.resume_command: list[str] | None = None
         self.start_pending = False
+        self.process_session: str | None = None
         self.output_queue: queue.Queue = queue.Queue()
         self.detection = "Devices not checked"
         self.command_serial = 0
@@ -240,6 +283,21 @@ class MidiWinGui:
         horizontal.grid(row=1, column=0, sticky="ew")
         vertical.grid(row=0, column=1, sticky="ns")
         self.canvas.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
+        self.canvas.bind("<Button-1>", self.inspect_control)
+        ttk.Label(parent, textvariable=self.canvas.hint, anchor="w").grid(
+            row=2, column=0, sticky="ew", pady=(5, 0)
+        )
+
+    def inspect_control(self, _event: tk.Event) -> None:
+        key = self.canvas.pointed_control()
+        if key is None:
+            return
+        device, control = key
+        mapping = self.canvas.mapping_lookup.get(key, {})
+        kind = "absolute" if "knob" in control or "fader" in control or "dry_wet" in control else "press"
+        if control.endswith("_encoder"):
+            kind = "relative"
+        self.open_inspector(target=(device, control, mapping.get("kind", kind)))
 
     def show_tab(self, name: str) -> None:
         if not hasattr(self, "book"):
@@ -339,10 +397,7 @@ class MidiWinGui:
     def inspect_last_input(self) -> None:
         if not self.history.events:
             return
-        previous = getattr(self, "inspector", None)
-        if previous is not None and previous.winfo_exists():
-            previous.destroy()
-        self.inspector = MappingInspector(self.root, self.input_config, history=tuple(self.history.events))
+        self.open_inspector(history=tuple(self.history.events))
 
     def set_session_status(self, text: str) -> None:
         if hasattr(self, "session_status"):
@@ -500,23 +555,32 @@ class MidiWinGui:
             return
         self.start_pending = True
         self.set_session_status("Checking the saved profile and background runtime…")
-        threading.Thread(target=self.prepare_process, args=(arguments,), daemon=True).start()
+        try:
+            threading.Thread(target=self.prepare_process, args=(arguments,), daemon=True).start()
+        except RuntimeError as error:
+            self.launch_process(arguments, self.resume_command, None, str(error))
 
     def prepare_process(self, arguments: list[str]) -> None:
         """Check the profile before asking the previous active session to stop."""
         resume = self.resume_command
         try:
-            config = load_config(self.requested_config_path)
-            errors = validate_config(config)
-            if errors:
-                raise ValueError("\n".join(errors))
+            config, _ = checked_profile(self.requested_config_path if self.using_defaults else self.config_path)
             marker = APP_DIR / "runtime.pid"
             previous = runtime_info(marker)
             if previous:
                 if previous["mode"] != "active":
                     raise RuntimeError("Another monitor or dry run is open. Stop it in its own console.")
                 profile = Path(previous["config"]) if previous["config"] else None
-                if not stop_runtime(marker, expected_pid=previous["pid"]):
+                if profile is None and (APP_DIR / "config.json").is_file():
+                    # Pin a real default file so its deletion cannot activate bundled mappings.
+                    profile = APP_DIR / "config.json"
+                try:
+                    stopped = stop_runtime(marker, expected_pid=previous["pid"])
+                except TimeoutError:
+                    # The stop marker is live and a slow worker may still honor it.
+                    resume = self.controller_command(profile)
+                    raise
+                if not stopped:
                     raise RuntimeError("The previous runtime changed. Please retry.")
                 # The paused runtime may use a different profile from this console.
                 resume = self.controller_command(profile)
@@ -534,7 +598,9 @@ class MidiWinGui:
             if error is not None or config is None:
                 raise RuntimeError(error or "Could not read the profile")
             self._append("$ " + subprocess.list2cmdline(command) + "\n")
+            session = uuid.uuid4().hex
             process = subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
+                                       env={**os.environ, "MIDIWIN_CONSOLE_SESSION": session},
                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                        text=True, errors="replace", bufsize=1,
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -544,13 +610,19 @@ class MidiWinGui:
             self.set_session_status("Console process could not start" + (" · Stop restores background runtime" if resume else " · see log"))
             return
         self.process = process
+        self.process_session = session
         self.clear_last_input()
         self.input_config = config
         if not arguments:
             self.resume_command = None
         mode = "Read-only input" if "--monitor" in arguments else "Dry-run mappings" if "--dry-run" in arguments else "Active mappings"
         self.set_session_status(mode + " running · " + ("mapped actions off" if arguments else "controls your desktop") + (" · background resumes on Stop" if self.resume_command else ""))
-        threading.Thread(target=self._read_process, args=(process,), daemon=True).start()
+        try:
+            threading.Thread(target=self._read_process, args=(process,), daemon=True).start()
+        except RuntimeError as exc:
+            self._append(f"Could not start log reader: {exc}\n")
+            self.stop_process()
+            return
         self.status.set("Running " + (" ".join(arguments) or "active runtime"))
 
     def run_once(self, arguments: list[str]) -> None:
@@ -570,7 +642,10 @@ class MidiWinGui:
         def worker() -> None:
             code, output = execute_command(command)
             self.output_queue.put(("command", token, arguments, code, "$ " + subprocess.list2cmdline(command) + "\n" + output))
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except RuntimeError as error:
+            self._handle_output(("command", token, arguments, None, f"Could not start check: {error}\n"))
 
     def _read_process(self, process: subprocess.Popen[str]) -> None:
         try:
@@ -605,6 +680,7 @@ class MidiWinGui:
             return
         if item[0] == "stopped":
             self.process = None
+            self.process_session = None
             self.set_session_status(f"Console process ended (exit {value})" + (" · Stop restores background runtime" if getattr(self, "resume_command", None) else " · see log"))
             self.status.set(f"Process stopped (exit {value})")
             self._append(f"[process stopped: exit {value}]\n")
@@ -634,24 +710,32 @@ class MidiWinGui:
             return False
         try:
             if self.process and self.process.poll() is None:
-                # This handle is always a child launched by this console.
-                self.process.terminate()
-                self.process.wait(timeout=2)
+                # The Windows venv launcher can have a different PID from its worker.
+                # Ask that exact session to stop and wait for the launcher to exit.
+                if self.process_session is None:
+                    raise OSError("The controller session is unknown.")
+                request_stop(APP_DIR / "runtime.pid", self.process_session)
+                self.process.wait(timeout=4)
         except (OSError, subprocess.SubprocessError) as error:
             self._append(f"Could not stop console process: {error}\n")
             self.set_session_status("Stop failed · retry Stop before closing")
             return False
         self.process = None
+        self.process_session = None
         if not resume:
             return True
         if self.resume_command:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
+                if runtime_info(APP_DIR / "runtime.pid") is not None:
+                    raise OSError("A controller is still running. Check its status and retry.")
+                if "--config" in self.resume_command:
+                    checked_profile(Path(self.resume_command[-1]))
                 subprocess.Popen(self.resume_command, cwd=Path(__file__).resolve().parents[1],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  stdin=subprocess.DEVNULL, creationflags=creationflags,
                                  env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
-            except (OSError, subprocess.SubprocessError) as error:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 self._append(f"Could not restore runtime: {error}\n")
                 self.status.set("Could not restore runtime; retry Stop")
                 self.set_session_status("Background restore failed · retry Stop")
@@ -748,10 +832,14 @@ class MidiWinGui:
             self.status.set("Select a mapping, then Inspect / try event")
             self.tree.focus_set()
             return
+        self.open_inspector(index=int(selected[0]))
+
+    def open_inspector(self, **selection: Any) -> None:
         previous = getattr(self, "inspector", None)
         if previous is not None and previous.winfo_exists():
             previous.destroy()
-        self.inspector = MappingInspector(self.root, self.config, int(selected[0]))
+        config = self.input_config if "history" in selection else self.config
+        self.inspector = MappingInspector(self.root, config, **selection)
 
     def settings_snapshot(self) -> tuple[str, ...]:
         values = []
@@ -785,7 +873,18 @@ class MidiWinGui:
         return self.save_settings() if choice else True
 
     def close(self) -> None:
-        if self.confirm_settings("closing") and self.stop_process():
+        if getattr(self, "start_pending", False):
+            self.status.set("Runtime check in progress · retry shortly")
+            return
+        if not self.confirm_settings("closing"):
+            return
+        if self.stop_process():
+            self.root.destroy()
+        elif self.process is None and self.resume_command and messagebox.askyesno(
+            "Background runtime could not resume",
+            "Close without restoring background control? Choose No to check the log and retry Stop.",
+            parent=self.root, default="no",
+        ):
             self.root.destroy()
 
 

@@ -2,12 +2,13 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from unittest.mock import Mock, patch
 
 import pytest
 
 from midiwin import cli
-from midiwin.runtime import claim_runtime, runtime_info, stop_runtime
+from midiwin.runtime import claim_runtime, request_stop, runtime_info, stop_runtime
 
 
 @pytest.fixture
@@ -53,7 +54,7 @@ def test_guarded_status_and_exclusive_claim(marker, capsys, mode):
         expected = os.getpid() + int(mode == "active")
         assert invoke("--stop-runtime", "--expected-pid", str(expected)) == 2
         assert not stop()
-        marker.with_suffix(".stop").write_text("stale session")
+        request_stop(marker, uuid.uuid4().hex)
         assert not stop()
     assert runtime_info(marker) is None
 
@@ -76,7 +77,7 @@ from midiwin.runtime import claim_runtime
 with claim_runtime(Path(sys.argv[1]), "active", None) as stop:
     if sys.argv[2] == "True":
         os._exit(5)
-    print("ready", flush=True)
+    print(os.getpid(), flush=True)
     deadline = time.monotonic() + 6
     while not stop():
         if time.monotonic() > deadline:
@@ -87,10 +88,24 @@ with claim_runtime(Path(sys.argv[1]), "active", None) as stop:
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True) as child:
         if not crash:
-            assert child.stdout.readline().strip() == "ready"
+            # On Windows a venv launcher can proxy another interpreter process.
+            pid = int(child.stdout.readline().strip())
+            assert runtime_info(marker)["pid"] == pid
             assert runtime_info(marker)["config"] is None
-            assert stop_runtime(marker, child.pid) == child.pid
+            assert stop_runtime(marker, pid) == pid
         assert child.wait(timeout=8) == (5 if crash else 0)
     assert runtime_info(marker) is None
     with claim_runtime(marker, "active", None) as stop:
+        assert not stop()
+
+
+def test_early_console_stop_skips_readers_and_does_not_affect_another_session(marker, monkeypatch):
+    session = uuid.uuid4().hex
+    request_stop(marker, session)
+    monkeypatch.setenv("MIDIWIN_CONSOLE_SESSION", session)
+    with patch.object(cli, "run_runtime") as run:
+        assert invoke("--config", "config.default.json", "--monitor") == 0
+        run.assert_not_called()
+    assert "MIDIWIN_CONSOLE_SESSION" not in os.environ
+    with claim_runtime(marker, "monitor", None) as stop:
         assert not stop()

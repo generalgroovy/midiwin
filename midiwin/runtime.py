@@ -53,19 +53,30 @@ def _check_legacy(marker: str) -> None:
         raise RuntimeError("Close the previous MIDIWIN runtime from its original installation first.")
 
 
+def stop_marker(path: Path, session: str) -> Path:
+    return path.with_suffix(f".{uuid.UUID(hex=session).hex}.stop")
+
+
+def request_stop(path: Path, session: str) -> None:
+    """A console can request shutdown even while its Python launcher is starting."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stop_marker(path, session).touch()
+
+
 @contextmanager
-def claim_runtime(path: Path, mode: str, config: Path | None) -> Iterator[Callable[[], bool]]:
+def claim_runtime(path: Path, mode: str, config: Path | None, *,
+                  session: str | None = None) -> Iterator[Callable[[], bool]]:
     with _lock(path) as acquired:
         if not acquired:
             raise RuntimeError("MIDIWIN is already running. Check --runtime-status first.")
         _check_legacy(_read(path))
-        stop = path.with_suffix(".stop")
-        session = uuid.uuid4().hex
+        session = uuid.UUID(hex=session).hex if session else uuid.uuid4().hex
+        stop = stop_marker(path, session)
         info = {"pid": os.getpid(), "mode": mode, "session": session,
                 "config": str(config.resolve()) if config is not None else None}
         path.write_text(json.dumps(info), encoding="ascii")
         try:
-            yield lambda: _read(stop) == session
+            yield stop.is_file
         finally:
             path.unlink(missing_ok=True)
             stop.unlink(missing_ok=True)
@@ -97,11 +108,11 @@ def stop_runtime(path: Path, expected_pid: int | None) -> int | None:
         raise RuntimeError("The active runtime changed. Check --runtime-status and retry.")
     # Only the observed session will honor this request, even if a different
     # worker starts between the status check and the write.
-    path.with_suffix(".stop").write_text(info["session"], encoding="ascii")
+    request_stop(path, info["session"])
     deadline = time.monotonic() + 4
     while time.monotonic() < deadline:
         with _lock(path) as acquired:
             if acquired:
                 return info["pid"]
         time.sleep(0.05)
-    raise RuntimeError("Stop request timed out. Check --runtime-status before retrying.")
+    raise TimeoutError("Stop request timed out. Check --runtime-status before retrying.")

@@ -100,7 +100,10 @@ def list_devices() -> list[str]:
     found: list[str] = []
     try:
         import hid
-        for item in hid.enumerate(NI_VENDOR_ID, F1_PRODUCT_ID):
+        devices = hid.enumerate(NI_VENDOR_ID, F1_PRODUCT_ID)
+        if not devices:
+            found.append("F1 HID not detected. Check the USB connection.")
+        for item in devices:
             found.append(
                 f"F1 HID path={item.get('path')!r} serial={item.get('serial_number')!r}"
             )
@@ -117,9 +120,8 @@ def list_devices() -> list[str]:
                 )
         else:
             found.append(
-                "X1 USB not visible to libusb. The backend loaded correctly; "
-                "assign WinUSB to Traktor Kontrol X1 (17cc:2305) with Zadig, "
-                "then reconnect it."
+                "X1 USB not visible to libusb. Check the cable and connection first. "
+                "If Windows detects an X1 MK1, review the WinUSB setup guide."
             )
     except Exception as exc:
         found.append(f"X1 USB backend unavailable: {exc}")
@@ -197,7 +199,7 @@ def run_x1(emit: Callable[[ControlEvent], None], stop: threading.Event, sync: Sy
     device = _find_x1()
     if device is None:
         raise RuntimeError(
-            "X1 not visible to libusb. Install WinUSB for USB 17cc:2305 with Zadig."
+            "X1 not visible to libusb. Check the connection and Windows driver."
         )
     previous_buttons: dict[str, bool] = {}
     previous_encoders: dict[str, int] = {}

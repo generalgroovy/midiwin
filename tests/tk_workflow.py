@@ -174,6 +174,19 @@ def run():
                 view.book.select(view.tabs["layout"])
                 root.update()
                 assert view.canvas.xview()[1] < 1 and view.canvas.yview()[1] < 1
+                capture("controller-layout.png")
+                # Click the centre of a pad, where labels can cover the shape.
+                pad = view.canvas.items["f1.grid_1"]
+                x1, y1, x2, y2 = view.canvas.coords(pad)
+                x = int((x1 + x2) / 2 - view.canvas.canvasx(0))
+                y = int((y1 + y2) / 2 - view.canvas.canvasy(0))
+                view.canvas.event_generate("<Motion>", x=x, y=y)
+                view.canvas.event_generate("<Button-1>", x=x, y=y)
+                root.update()
+                assert view.inspector.winfo_exists()
+                assert view.inspector.mapping["control"] == "grid_1"
+                assert "f1.shift" in view.inspector.result.get("1.0", "end")
+                view.inspector.destroy()
                 view.canvas.xview_moveto(1)
                 view.canvas.yview_moveto(1)
                 assert view.canvas.xview()[1] == 1 and view.canvas.yview()[1] == 1
@@ -245,7 +258,7 @@ def run():
                 assert load_config(profile)["display_controls"]["brightness"]["minimum_percent"] == 13
                 assert not callback_errors, callback_errors
                 report = {"platform": sys.platform, "full_window": [width, height], "narrow_window": [860, 620], "tk": str(root.tk.call("info", "patchlevel")), "checks": ["clear next readiness action", "diagnostic exit zero does not claim hardware", "inspection and active control separated", "narrow full window visibility", "recover both search filters", "mapping link focus", "scrollable controller diagram", "mapping search and stable indices", "layered preview", "full script details", "invalid event recovery", "visible inspector layout", "empty search recovery", "cancel reload and close", "save and discard reload", "invalid draft preserves profile", "no subprocess operations", "no Tk callback errors"]}
-                report["checks"].extend(["Ctrl+F and Enter", "capture and inspect completed chord", "chain held state offline", "last-input stale-process guard", "received input to offline inspector", "unmapped input explanation", "580x480 inspector header and controls contained", "Show JSON at minimum inspector size"])
+                report["checks"].extend(["diagram to offline inspector", "Ctrl+F and Enter", "capture and inspect completed chord", "chain held state offline", "last-input stale-process guard", "received input to offline inspector", "unmapped input explanation", "580x480 inspector header and controls contained", "Show JSON at minimum inspector size"])
                 (evidence / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
                 print(json.dumps(report))
         finally:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from .actions import ActionDispatcher
@@ -103,7 +104,10 @@ def main() -> int:
 
     mode = "monitor" if args.monitor else "dry-run" if args.dry_run else "active"
     try:
-        with claim_runtime(PID_FILE, mode, args.config) as stop_requested:
+        session = os.environ.pop("MIDIWIN_CONSOLE_SESSION", None)
+        with claim_runtime(PID_FILE, mode, args.config, session=session) as stop_requested:
+            if stop_requested():
+                return 0
             router = EventRouter(config, dry_run=args.dry_run, monitor=args.monitor)
             print(f"MIDIWIN running in {mode} mode. Config: {args.config or APP_DIR / 'config.json'}")
             print("Press Ctrl+C to stop.")
