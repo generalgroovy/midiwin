@@ -95,12 +95,21 @@ def test_gui_can_save_its_first_default_profile(tmp_path, monkeypatch):
 def test_device_diagnostics_work_with_invalid_mappings(tmp_path, monkeypatch, capsys):
     path = tmp_path / 'invalid.json'
     path.write_text('{"mappings": null}', encoding='utf-8')
-    devices = Mock(return_value=['F1 example device'])
+    devices = Mock(return_value=['F1 HID path=example'])
     monkeypatch.setattr('midiwin.cli.list_devices', devices)
     monkeypatch.setattr('sys.argv', ['midiwin', '--config', str(path), '--list-devices'])
     assert main() == 0
     devices.assert_called_once()
-    assert 'F1 example device' in capsys.readouterr().out
+    assert 'F1 HID path=example' in capsys.readouterr().out
+
+
+def test_missing_device_and_backend_errors_are_not_counted_as_controllers(monkeypatch):
+    devices = Mock(return_value=["F1 HID unavailable: example", "X1 USB not visible to libusb."])
+    monkeypatch.setattr("midiwin.cli.list_devices", devices)
+    monkeypatch.setattr("sys.argv", ["midiwin", "--list-devices"])
+    assert main() == 1
+    devices.return_value.append("X1 USB bus=3 address=2 backend=libusb1")
+    assert main() == 0
 
 
 def test_gui_relative_configuration_is_resolved_before_child_launch(tmp_path, monkeypatch):

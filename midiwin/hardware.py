@@ -3,15 +3,19 @@ from __future__ import annotations
 import struct
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .common import ControlEvent
+
+SyncButtons = Callable[[str, Iterable[str]], None]
 
 NI_VENDOR_ID = 0x17CC
 F1_PRODUCT_ID = 0x1120
 X1_PRODUCT_ID = 0x2305
 
+# A single report can change multiple buttons. Apply layer bits before their pads.
 F1_BUTTON_MASKS = {
+    "shift": 0x00800000,
     "grid_8": 0x00000001, "grid_7": 0x00000002,
     "grid_6": 0x00000004, "grid_5": 0x00000008,
     "grid_4": 0x00000010, "grid_3": 0x00000020,
@@ -22,7 +26,7 @@ F1_BUTTON_MASKS = {
     "grid_10": 0x00004000, "grid_9": 0x00008000,
     "select_push": 0x00040000, "browse": 0x00080000,
     "size": 0x00100000, "type": 0x00200000,
-    "reverse": 0x00400000, "shift": 0x00800000,
+    "reverse": 0x00400000,
     "capture": 0x02000000, "quant": 0x04000000,
     "sync": 0x08000000, "play_4": 0x10000000,
     "play_3": 0x20000000, "play_2": 0x40000000,
@@ -34,6 +38,7 @@ F1_ANALOG_OFFSETS = {
 }
 
 X1_BUTTONS = {
+    "shift": (4, 4), "hotcue": (4, 7),
     "deck_a_play": (0, 0), "deck_a_cue": (0, 1),
     "deck_a_beat_left": (0, 2), "deck_a_out": (0, 3),
     "deck_a_fx2": (1, 0), "deck_a_fx1": (1, 1),
@@ -49,8 +54,7 @@ X1_BUTTONS = {
     "fx1_button_2": (3, 6), "fx1_button_3": (3, 7),
     "fx2_on": (4, 0), "fx2_button_1": (4, 1),
     "fx2_button_2": (4, 2), "fx2_button_3": (4, 3),
-    "shift": (4, 4), "deck_b_fx2": (4, 5),
-    "deck_b_fx1": (4, 6), "hotcue": (4, 7),
+    "deck_b_fx2": (4, 5), "deck_b_fx1": (4, 6),
 }
 X1_ENCODERS = {
     "deck_a_browse_encoder": (6, False),
@@ -131,18 +135,18 @@ def _normalize_f1_report(data: list[int] | bytes) -> bytes | None:
     return None
 
 
-def run_f1(emit: Callable[[ControlEvent], None], stop: threading.Event) -> None:
+def run_f1(emit: Callable[[ControlEvent], None], stop: threading.Event, sync: SyncButtons) -> None:
     import hid
     devices = hid.enumerate(NI_VENDOR_ID, F1_PRODUCT_ID)
     if not devices:
         raise RuntimeError("F1 not found")
     device = hid.device()
     device.open_path(devices[0]["path"])
-    device.set_nonblocking(False)
     previous_buttons: int | None = None
     previous_encoder: int | None = None
     previous_analog: dict[str, int] = {}
     try:
+        device.set_nonblocking(False)
         while not stop.is_set():
             raw = device.read(64, 250)
             if not raw:
@@ -151,7 +155,9 @@ def run_f1(emit: Callable[[ControlEvent], None], stop: threading.Event) -> None:
             if report is None:
                 continue
             buttons = int.from_bytes(report[1:5], "little")
-            if previous_buttons is not None:
+            if previous_buttons is None:
+                sync("f1", [name for name, mask in F1_BUTTON_MASKS.items() if buttons & mask])
+            else:
                 changed = previous_buttons ^ buttons
                 for control, mask in F1_BUTTON_MASKS.items():
                     if changed & mask:
@@ -181,10 +187,11 @@ def run_f1(emit: Callable[[ControlEvent], None], stop: threading.Event) -> None:
                     emit(ControlEvent("f1", control, "absolute", value, 0, 4096))
                 previous_analog[control] = value
     finally:
+        sync("f1", ())
         device.close()
 
 
-def run_x1(emit: Callable[[ControlEvent], None], stop: threading.Event) -> None:
+def run_x1(emit: Callable[[ControlEvent], None], stop: threading.Event, sync: SyncButtons) -> None:
     import usb.util
 
     device = _find_x1()
@@ -192,11 +199,11 @@ def run_x1(emit: Callable[[ControlEvent], None], stop: threading.Event) -> None:
         raise RuntimeError(
             "X1 not visible to libusb. Install WinUSB for USB 17cc:2305 with Zadig."
         )
-    device.set_configuration()
     previous_buttons: dict[str, bool] = {}
     previous_encoders: dict[str, int] = {}
     previous_analogs: dict[str, int] = {}
     try:
+        device.set_configuration()
         while not stop.is_set():
             try:
                 raw = bytes(device.read(0x84, 24, timeout=250))
@@ -206,6 +213,7 @@ def run_x1(emit: Callable[[ControlEvent], None], stop: threading.Event) -> None:
                 raise
             if len(raw) != 24:
                 continue
+            first = not previous_buttons
             for control, (byte_index, bit_index) in X1_BUTTONS.items():
                 pressed = bool(raw[1 + byte_index] & (1 << bit_index))
                 previous = previous_buttons.get(control)
@@ -219,6 +227,8 @@ def run_x1(emit: Callable[[ControlEvent], None], stop: threading.Event) -> None:
                             int(pressed),
                         )
                     )
+            if first:
+                sync("x1", [name for name, held in previous_buttons.items() if held])
             for control, (index, high_nibble) in X1_ENCODERS.items():
                 position = raw[index] >> 4 if high_nibble else raw[index] & 0x0F
                 previous = previous_encoders.get(control)
@@ -234,13 +244,15 @@ def run_x1(emit: Callable[[ControlEvent], None], stop: threading.Event) -> None:
                 if previous is not None and previous != value:
                     emit(ControlEvent("x1", control, "absolute", value, 0, 4095))
     finally:
+        sync("x1", ())
         try:
             usb.util.dispose_resources(device)
         except Exception:
             pass
 
 
-def run_runtime(emit: Callable[[ControlEvent], None]) -> None:
+def run_runtime(emit: Callable[[ControlEvent], None], sync: SyncButtons,
+                stop_requested: Callable[[], bool]) -> None:
     stop = threading.Event()
     threads: list[threading.Thread] = []
     for name, target in (("F1", run_f1), ("X1", run_x1)):
@@ -248,7 +260,7 @@ def run_runtime(emit: Callable[[ControlEvent], None]) -> None:
             while not stop.is_set():
                 try:
                     print(f"Connecting {label}...", flush=True)
-                    worker(emit, stop)
+                    worker(emit, stop, sync)
                 except Exception as exc:
                     print(f"{label}: {exc}", flush=True)
                     stop.wait(2.0)
@@ -256,9 +268,12 @@ def run_runtime(emit: Callable[[ControlEvent], None]) -> None:
         thread.start()
         threads.append(thread)
     try:
-        while True:
-            time.sleep(1)
+        while not stop_requested():
+            stop.wait(0.25)
     except KeyboardInterrupt:
+        pass
+    finally:
         stop.set()
+        deadline = time.monotonic() + 2.0
         for thread in threads:
-            thread.join(timeout=2)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
